@@ -8,6 +8,7 @@ target_sources(WarpX
     WarpXMovingWindow.cpp
     WarpXTagging.cpp
     WarpXUtil.cpp
+    STLMaterialUtils.cpp
     WarpXrocfftUtil.cpp
     WarpXVersion.cpp
     cnpy.cpp
