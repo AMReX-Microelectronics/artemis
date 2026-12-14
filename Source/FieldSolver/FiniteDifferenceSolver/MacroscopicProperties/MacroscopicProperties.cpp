@@ -1,5 +1,7 @@
 #include "MacroscopicProperties.H"
 
+#include "Utils/STLMaterialUtils.H"
+
 #include "Utils/Parser/ParserUtils.H"
 #include "Utils/TextMsg.H"
 #include "Utils/cnpy.h"
@@ -332,6 +334,38 @@ MacroscopicProperties::InitData ()
             InitializeMacroMultiFabFromNumpy(m_eps_mf.get(), m_epsilon_npy_filename2, lev, m_npy_k_index2, m_epsilon_npy_value);
         }
     }
+
+
+
+
+    ////////////////////////
+    /// ADDED BY MH
+    // Initialize epsilon from STL (Case 06)
+    {
+        amrex::ParmParse pp_macro("macroscopic");
+        std::string stl_file;
+
+        if (pp_macro.query("stl_file", stl_file)) {
+
+            amrex::Real eps_r_inside = 4.0; // default
+            amrex::Real eps_r_outside = 1.0;
+
+            pp_macro.query("stl_epsilon_r_inside", eps_r_inside);
+            pp_macro.query("stl_epsilon_r_outside", eps_r_outside);
+
+            STLMaterialUtils::FillMaterialFromSTL(
+                *m_eps_mf,
+                warpx.Geom(lev),
+                stl_file,
+                eps_r_inside * PhysConst::ep0,
+                eps_r_outside * PhysConst::ep0
+            );
+        }
+    }
+    /// ADDED BY MH
+    ///////
+
+
 
     ////////////////////////
     // Initialize mu
