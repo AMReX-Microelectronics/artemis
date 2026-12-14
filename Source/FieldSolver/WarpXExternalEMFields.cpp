@@ -1,5 +1,6 @@
 #include "WarpX.H"
 #include "BoundaryConditions/PML.H"
+#include "BoundaryConditions/WarpX_PEC.H"
 #include "Evolve/WarpXDtType.H"
 #include "Utils/WarpXConst.H"
 #include "Utils/WarpXUtil.H"
@@ -51,6 +52,14 @@ WarpX::ApplyExternalFieldExcitationOnGrid (int const externalfieldtype, DtType a
                                                        Eyfield_flag_parser->compile<3>(),
                                                        Ezfield_flag_parser->compile<3>(),
                                                        lev, a_dt_type );
+                    if (pml[lev]->isConvolutional()) {
+                        // With the CPML the total field is in component 0 and component 1
+                        // must stay zero (the excitation above was applied to every component)
+                        for (int idir = 0; idir < 3; ++idir) {
+                            amrex::MultiFab* mf = pml[lev]->GetE_fp(idir);
+                            mf->setVal(0._rt, 1, mf->nComp()-1, mf->nGrowVect());
+                        }
+                    }
             }
         }
         if (externalfieldtype == ExternalFieldType::AllExternal || externalfieldtype == ExternalFieldType::BfieldExternal) {
@@ -98,6 +107,41 @@ WarpX::ApplyExternalFieldExcitationOnGrid (int const externalfieldtype, DtType a
         }
 #endif
     } // for loop over level
+
+    // Re-apply the field boundary conditions, and the PEC mask, on any field that
+    // was just excited. The excitation is applied after EvolveE/EvolveB, which have
+    // already applied the boundary conditions and the PEC mask, so a hard (or soft)
+    // source whose flag region touches a PEC domain boundary or a PEC (GDS/numpy)
+    // layer would otherwise overwrite them (e.g., leave a nonzero tangential E on a
+    // PEC wall). Only the fine patch is excited, so only the fine patch is corrected.
+    const bool e_excited =
+        E_excitation_grid_s == "parse_e_excitation_grid_function" &&
+        (externalfieldtype == ExternalFieldType::AllExternal ||
+         externalfieldtype == ExternalFieldType::EfieldExternal ||
+         externalfieldtype == ExternalFieldType::EfieldExternalPML);
+    const bool b_excited =
+        B_excitation_grid_s == "parse_b_excitation_grid_function" &&
+        (externalfieldtype == ExternalFieldType::AllExternal ||
+         externalfieldtype == ExternalFieldType::BfieldExternal);
+    for (int lev = 0; lev <= finest_level; ++lev) {
+        if (e_excited) {
+            if (PEC::isAnyBoundaryPEC()) {
+                // PEC on E, including the split E fields in the PML region
+                ApplyEfieldBoundary(lev, PatchType::fine);
+            }
+            // PEC mask on the grid (including the guard cells, which the excitation
+            // also writes) and, if extended, in the PML
+            const bool include_guard_cells = true;
+            ApplyPECMaskToEfield(lev, include_guard_cells);
+        }
+        if (b_excited && PEC::isAnyBoundaryPEC()) {
+            // PEC only: Silver-Mueller (in ApplyBfieldBoundary) advances B using E
+            // and must not be applied a second time within a half step
+            PEC::ApplyPECtoBfield( { get_pointer_Bfield_fp(lev, 0),
+                                     get_pointer_Bfield_fp(lev, 1),
+                                     get_pointer_Bfield_fp(lev, 2) }, lev, PatchType::fine);
+        }
+    }
 }
 
 void
@@ -108,7 +152,8 @@ WarpX::ApplyExternalFieldExcitationOnGrid (
        ParserExecutor<4> const& zfield_parser,
        ParserExecutor<3> const& xflag_parser,
        ParserExecutor<3> const& yflag_parser,
-       ParserExecutor<3> const& zflag_parser, const int lev, DtType a_dt_type )
+       ParserExecutor<3> const& zflag_parser, const int lev, DtType a_dt_type,
+       amrex::Real a_time_offset )
 {
     // This function adds the contribution from an external excitation to the fields.
     // A flag is used to determine the type of excitation.
@@ -124,7 +169,9 @@ WarpX::ApplyExternalFieldExcitationOnGrid (
         mfy_stag[idim] = mfy->ixType()[idim];
         mfz_stag[idim] = mfz->ixType()[idim];
     }
-    amrex::Real t = gett_new(lev);
+    // a_time_offset (default 0) lets callers evaluate the excitation at a time other than t_new,
+    // e.g., at the end of a half step (see WarpX::MacroscopicEvolveHM_2nd)
+    amrex::Real t = gett_new(lev) + a_time_offset;
     const auto problo = Geom(lev).ProbLoArray();
     const auto dx = Geom(lev).CellSizeArray();
     amrex::IntVect x_nodal_flag = mfx->ixType().toIntVect();

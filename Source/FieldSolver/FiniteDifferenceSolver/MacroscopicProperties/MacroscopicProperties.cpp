@@ -38,6 +38,7 @@ MacroscopicProperties::MacroscopicProperties ()
 void
 MacroscopicProperties::ReadParameters ()
 {
+    auto &warpx = WarpX::GetInstance();
     ParmParse pp_macroscopic("macroscopic");
     // Since macroscopic maxwell solve is turned on,
     // user-defined sigma, mu, and epsilon are queried.
@@ -166,8 +167,47 @@ MacroscopicProperties::ReadParameters ()
             utils::parser::makeParser(m_str_mu_function,{"x","y","z"}));
     }
 
+
+    // Lumped resistor / capacitor values per edge direction. Any direction that is not
+    // specified defaults to "0", which means "no element" on those edges.
+    auto read_lumped_parser = [&pp_macroscopic] (std::string const& name, std::string& str,
+                                                 std::unique_ptr<amrex::Parser>& parser) -> bool {
+        bool const specified = pp_macroscopic.contains(name.c_str());
+        if (specified) {
+            utils::parser::Store_parserString(pp_macroscopic, name, str);
+        } else {
+            str = "0";
+        }
+        parser = std::make_unique<amrex::Parser>(utils::parser::makeParser(str, {"x","y","z"}));
+        return specified;
+    };
+
+    if (warpx.use_lumped_resistor == 1){
+        bool any = false;
+        any |= read_lumped_parser("lumped_resistor_x_function(x,y,z)", m_str_lumped_resistor_x_function, m_lumped_resistor_x_parser);
+        any |= read_lumped_parser("lumped_resistor_y_function(x,y,z)", m_str_lumped_resistor_y_function, m_lumped_resistor_y_parser);
+        any |= read_lumped_parser("lumped_resistor_z_function(x,y,z)", m_str_lumped_resistor_z_function, m_lumped_resistor_z_parser);
+        if (!any) {
+            ablastr::warn_manager::WMRecordWarning("Lumped elements",
+                "algo.use_lumped_resistor = 1 but no macroscopic.lumped_resistor_{x,y,z}_function(x,y,z) "
+                "was given; no resistors will be applied.");
+        }
+    }
+
+    if (warpx.use_lumped_capacitor == 1){
+        bool any = false;
+        any |= read_lumped_parser("lumped_capacitor_x_function(x,y,z)", m_str_lumped_capacitor_x_function, m_lumped_capacitor_x_parser);
+        any |= read_lumped_parser("lumped_capacitor_y_function(x,y,z)", m_str_lumped_capacitor_y_function, m_lumped_capacitor_y_parser);
+        any |= read_lumped_parser("lumped_capacitor_z_function(x,y,z)", m_str_lumped_capacitor_z_function, m_lumped_capacitor_z_parser);
+        if (!any) {
+            ablastr::warn_manager::WMRecordWarning("Lumped elements",
+                "algo.use_lumped_capacitor = 1 but no macroscopic.lumped_capacitor_{x,y,z}_function(x,y,z) "
+                "was given; no capacitors will be applied.");
+        }
+    }
+
 #ifdef WARPX_MAG_LLG
-    auto &warpx = WarpX::GetInstance();
+    // auto &warpx = WarpX::GetInstance();
     pp_macroscopic.get("mag_Ms_init_style", m_mag_Ms_s);
     if (m_mag_Ms_s == "constant") pp_macroscopic.get("mag_Ms", m_mag_Ms);
     // _mag_ such that it's clear the Ms variable is only meaningful for magnetic materials
@@ -253,6 +293,31 @@ MacroscopicProperties::InitData ()
     amrex::BoxArray ba = warpx.boxArray(lev);
     amrex::DistributionMapping dmap = warpx.DistributionMap(lev);
     const amrex::IntVect ng_EB_alloc = warpx.getngEB();
+
+    // lumped elements are defined on edges, so we get the index type of the current
+    // which is defined on edges
+    amrex::IntVect jx_stag = warpx.get_pointer_current_fp(lev,0)->ixType().toIntVect();
+    amrex::IntVect jy_stag = warpx.get_pointer_current_fp(lev,1)->ixType().toIntVect();
+    amrex::IntVect jz_stag = warpx.get_pointer_current_fp(lev,2)->ixType().toIntVect();
+
+    for ( int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+        jx_IndexType[idim] = jx_stag[idim];
+        jy_IndexType[idim] = jy_stag[idim];
+        jz_IndexType[idim] = jz_stag[idim];
+    }
+    // lumped elements live at the same (edge) locations as J and E
+    for (int idim = 0; idim < 3; ++idim) {
+        int const sx = (idim < AMREX_SPACEDIM) ? jx_stag[idim] : 0;
+        int const sy = (idim < AMREX_SPACEDIM) ? jy_stag[idim] : 0;
+        int const sz = (idim < AMREX_SPACEDIM) ? jz_stag[idim] : 0;
+        lumped_resistor_x_IndexType[idim]  = sx;
+        lumped_resistor_y_IndexType[idim]  = sy;
+        lumped_resistor_z_IndexType[idim]  = sz;
+        lumped_capacitor_x_IndexType[idim] = sx;
+        lumped_capacitor_y_IndexType[idim] = sy;
+        lumped_capacitor_z_IndexType[idim] = sz;
+    }
+
     // Define material property multifabs using ba and dmap from WarpX instance
     // sigma is cell-centered MultiFab
     m_sigma_mf = std::make_unique<amrex::MultiFab>(ba, dmap, 1, ng_EB_alloc);
@@ -289,6 +354,13 @@ MacroscopicProperties::InitData ()
         if (!m_sigma_npy_filename2.empty()) {
             InitializePECFromSigma(m_sigma_mf.get(), PECx, PECy, m_npy_k_index2);
         }
+        // InitializePECFromSigma only sets the valid region. Fill the guard cells from
+        // the neighboring grids so the mask can also be applied to the E guard cells
+        // (e.g., after an excitation, which writes into them). Guard cells outside the
+        // domain keep the value 1; the PML has its own mask.
+        PECx->FillBoundary(warpx.Geom(lev).periodicity());
+        PECy->FillBoundary(warpx.Geom(lev).periodicity());
+        PECz->FillBoundary(warpx.Geom(lev).periodicity());
         // zero sigma
         m_sigma_mf->setVal(0.);
     }
@@ -384,6 +456,37 @@ MacroscopicProperties::InitData ()
         InitializeMacroMultiFabFromNumpy(m_mu_mf.get(), m_mu_npy_filename, lev, m_npy_k_index, m_mu_npy_value);
         if (!m_mu_npy_filename2.empty()) {
             InitializeMacroMultiFabFromNumpy(m_mu_mf.get(), m_mu_npy_filename2, lev, m_npy_k_index2, m_mu_npy_value);
+        }
+    }
+
+    if (warpx.use_lumped_resistor == 1){
+        m_lumped_resistor_x_mf = std::make_unique<amrex::MultiFab>(amrex::convert(ba,jx_stag), dmap, 1, ng_EB_alloc);
+        m_lumped_resistor_y_mf = std::make_unique<amrex::MultiFab>(amrex::convert(ba,jy_stag), dmap, 1, ng_EB_alloc);
+        m_lumped_resistor_z_mf = std::make_unique<amrex::MultiFab>(amrex::convert(ba,jz_stag), dmap, 1, ng_EB_alloc);
+
+        InitializeMacroMultiFabUsingParser(m_lumped_resistor_x_mf.get(), m_lumped_resistor_x_parser->compile<3>(), lev);
+        InitializeMacroMultiFabUsingParser(m_lumped_resistor_y_mf.get(), m_lumped_resistor_y_parser->compile<3>(), lev);
+        InitializeMacroMultiFabUsingParser(m_lumped_resistor_z_mf.get(), m_lumped_resistor_z_parser->compile<3>(), lev);
+
+        // R < 0 is a negative conductance and makes the E update unstable; R = 0 means "no resistor"
+        for (auto const* mf : {m_lumped_resistor_x_mf.get(), m_lumped_resistor_y_mf.get(), m_lumped_resistor_z_mf.get()}) {
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(mf->min(0, mf->nGrow()) >= 0._rt,
+                "macroscopic.lumped_resistor_*_function must be non-negative (0 means no resistor)");
+        }
+    }
+
+    if (warpx.use_lumped_capacitor == 1){
+        m_lumped_capacitor_x_mf = std::make_unique<amrex::MultiFab>(amrex::convert(ba,jx_stag), dmap, 1, ng_EB_alloc);
+        m_lumped_capacitor_y_mf = std::make_unique<amrex::MultiFab>(amrex::convert(ba,jy_stag), dmap, 1, ng_EB_alloc);
+        m_lumped_capacitor_z_mf = std::make_unique<amrex::MultiFab>(amrex::convert(ba,jz_stag), dmap, 1, ng_EB_alloc);
+
+        InitializeMacroMultiFabUsingParser(m_lumped_capacitor_x_mf.get(), m_lumped_capacitor_x_parser->compile<3>(), lev);
+        InitializeMacroMultiFabUsingParser(m_lumped_capacitor_y_mf.get(), m_lumped_capacitor_y_parser->compile<3>(), lev);
+        InitializeMacroMultiFabUsingParser(m_lumped_capacitor_z_mf.get(), m_lumped_capacitor_z_parser->compile<3>(), lev);
+
+        for (auto const* mf : {m_lumped_capacitor_x_mf.get(), m_lumped_capacitor_y_mf.get(), m_lumped_capacitor_z_mf.get()}) {
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(mf->min(0, mf->nGrow()) >= 0._rt,
+                "macroscopic.lumped_capacitor_*_function must be non-negative (0 means no capacitor)");
         }
     }
 

@@ -865,7 +865,17 @@ WarpX::EvolveB (int lev, PatchType patch_type, amrex::Real a_dt, DtType a_dt_typ
 
     // Evolve B field in PML cells
     if (do_pml && pml[lev]->ok()) {
-        if (patch_type == PatchType::fine) {
+        if (pml[lev]->isConvolutional()) {
+            if (patch_type == PatchType::fine) {
+                m_fdtd_solver_fp[lev]->EvolveBCPML(
+                    pml[lev]->GetB_fp(), pml[lev]->GetE_fp(), pml[lev]->GetPsiB_fp(),
+                    pml[lev]->GetMultiSigmaBox_fp(), a_dt, a_dt_type);
+            } else {
+                m_fdtd_solver_cp[lev]->EvolveBCPML(
+                    pml[lev]->GetB_cp(), pml[lev]->GetE_cp(), pml[lev]->GetPsiB_cp(),
+                    pml[lev]->GetMultiSigmaBox_cp(), a_dt, a_dt_type);
+            }
+        } else if (patch_type == PatchType::fine) {
             m_fdtd_solver_fp[lev]->EvolveBPML(
                 pml[lev]->GetB_fp(), pml[lev]->GetE_fp(), a_dt, WarpX::do_dive_cleaning);
         } else {
@@ -915,7 +925,29 @@ WarpX::EvolveE (int lev, PatchType patch_type, amrex::Real a_dt)
     }
 
     // Evolve E field in PML cells
-    if (do_pml && pml[lev]->ok()) {
+    if (do_pml && pml[lev]->ok() && pml[lev]->isConvolutional()) {
+        if (patch_type == PatchType::fine) {
+            m_fdtd_solver_fp[lev]->EvolveECPML(
+                pml[lev]->GetE_fp(),
+#ifdef WARPX_MAG_LLG
+                pml[lev]->GetH_fp(),
+#else
+                pml[lev]->GetB_fp(),
+#endif
+                pml[lev]->Getj_fp(), pml[lev]->GetPsiE_fp(),
+                pml[lev]->GetMultiSigmaBox_fp(), a_dt, pml_has_particles );
+        } else {
+            m_fdtd_solver_cp[lev]->EvolveECPML(
+                pml[lev]->GetE_cp(),
+#ifdef WARPX_MAG_LLG
+                pml[lev]->GetH_cp(),
+#else
+                pml[lev]->GetB_cp(),
+#endif
+                pml[lev]->Getj_cp(), pml[lev]->GetPsiE_cp(),
+                pml[lev]->GetMultiSigmaBox_cp(), a_dt, pml_has_particles );
+        }
+    } else if (do_pml && pml[lev]->ok()) {
         if (patch_type == PatchType::fine) {
             m_fdtd_solver_fp[lev]->EvolveEPML(
                 pml[lev]->GetE_fp(),
@@ -1092,9 +1124,44 @@ WarpX::MacroscopicEvolveE (int lev, PatchType patch_type, amrex::Real a_dt) {
 #endif
                                                current_fp[lev], m_edge_lengths[lev], a_dt,
                                                m_macroscopic_properties);
+
     // Evolve E field in PML cells
     if (do_pml && pml[lev]->ok()) {
-        if (patch_type == PatchType::fine) {
+        if (pml[lev]->isConvolutional()) {
+            // CPML: same material update (alpha/beta with local eps, sigma; H = B/mu
+            // with local mu) as in the interior, applied to the stretched curl
+            if (patch_type == PatchType::fine) {
+                m_fdtd_solver_fp[lev]->MacroscopicEvolveECPML(
+                    pml[lev]->GetE_fp(),
+#ifndef WARPX_MAG_LLG
+                    pml[lev]->GetB_fp(),
+#else
+                    pml[lev]->GetH_fp(),
+#endif
+                    pml[lev]->Getj_fp(), pml[lev]->GetPsiE_fp(),
+                    pml[lev]->GetMultiSigmaBox_fp(),
+                    a_dt, pml_has_particles,
+                    m_macroscopic_properties,
+                    pml[lev]->Geteps_fp(),
+                    pml[lev]->Getmu_fp(),
+                    pml[lev]->Getsigma_fp() );
+            } else {
+                m_fdtd_solver_cp[lev]->MacroscopicEvolveECPML(
+                    pml[lev]->GetE_cp(),
+#ifndef WARPX_MAG_LLG
+                    pml[lev]->GetB_cp(),
+#else
+                    pml[lev]->GetH_cp(),
+#endif
+                    pml[lev]->Getj_cp(), pml[lev]->GetPsiE_cp(),
+                    pml[lev]->GetMultiSigmaBox_cp(),
+                    a_dt, pml_has_particles,
+                    m_macroscopic_properties,
+                    pml[lev]->Geteps_cp(),
+                    pml[lev]->Getmu_cp(),
+                    pml[lev]->Getsigma_cp() );
+            }
+        } else if (patch_type == PatchType::fine) {
             m_fdtd_solver_fp[lev]->MacroscopicEvolveEPML(
                 pml[lev]->GetE_fp(),
 #ifndef WARPX_MAG_LLG
@@ -1125,22 +1192,20 @@ WarpX::MacroscopicEvolveE (int lev, PatchType patch_type, amrex::Real a_dt) {
                 pml[lev]->Getmu_cp(),
                 pml[lev]->Getsigma_cp() );
         }
-
-        if (use_PEC_mask) {
-            amrex::MultiFab* Ex_PEC = pml[lev]->GetE_fp(0);
-            amrex::MultiFab* Ey_PEC = pml[lev]->GetE_fp(1);
-            amrex::MultiFab* Ez_PEC = pml[lev]->GetE_fp(2);
-            amrex::MultiFab* PECx_PEC = pml[lev]->GetPEC_fp(0);
-            amrex::MultiFab* PECy_PEC = pml[lev]->GetPEC_fp(1);
-            amrex::MultiFab* PECz_PEC = pml[lev]->GetPEC_fp(2);
-
-            // 0 ghost cells or nge?
-            MultiFab::Multiply(*Ex_PEC, *PECx_PEC, 0, 0, 2, 0);
-            MultiFab::Multiply(*Ey_PEC, *PECy_PEC, 0, 0, 2, 0);
-            MultiFab::Multiply(*Ez_PEC, *PECz_PEC, 0, 0, 2, 0);
-        }
-
     }
+
+    // Apply the PEC mask to the interior E (and, if extended, to the PML E and the
+    // CPML memory variables) right after the update, *before* the E guard cells and
+    // the PML are filled (FillBoundaryE -> PML::Exchange). If the mask were only
+    // applied after FillBoundaryE, the guard cells of the interior grids, and the PML
+    // copy of the interface plane (which the PML receives from the interior), would
+    // keep unmasked tangential E on the PEC edges until the next exchange, and the
+    // following B update would see inconsistent E on the two sides of the PML
+    // interface (and of interior box boundaries) along the PEC layer. The mask is
+    // applied again after any E excitation (ApplyExternalFieldExcitationOnGrid),
+    // so masked edges stay exactly zero.
+    const bool include_guard_cells = false;
+    ApplyPECMaskToEfield(lev, include_guard_cells);
 
     ApplyEfieldBoundary(lev, patch_type);
 }
@@ -1149,25 +1214,25 @@ WarpX::MacroscopicEvolveE (int lev, PatchType patch_type, amrex::Real a_dt) {
 #ifdef WARPX_MAG_LLG
 // define WarpX::MacroscopicEvolveHM
 void
-WarpX::MacroscopicEvolveHM (amrex::Real a_dt)
+WarpX::MacroscopicEvolveHM (amrex::Real a_dt, DtType a_dt_type)
 {
     for (int lev = 0; lev <= finest_level; ++lev ) {
-        MacroscopicEvolveHM(lev, a_dt);
+        MacroscopicEvolveHM(lev, a_dt, a_dt_type);
     }
 }
 
 void
-WarpX::MacroscopicEvolveHM (int lev, amrex::Real a_dt) {
+WarpX::MacroscopicEvolveHM (int lev, amrex::Real a_dt, DtType a_dt_type) {
 
     WARPX_PROFILE("WarpX::MacroscopicEvolveHM()");
-    MacroscopicEvolveHM(lev, PatchType::fine, a_dt);
+    MacroscopicEvolveHM(lev, PatchType::fine, a_dt, a_dt_type);
     if (lev > 0) {
         amrex::Abort("Macroscopic EvolveHM is not implemented for lev>0, yet.");
     }
 }
 
 void
-WarpX::MacroscopicEvolveHM (int lev, PatchType patch_type, amrex::Real a_dt) {
+WarpX::MacroscopicEvolveHM (int lev, PatchType patch_type, amrex::Real a_dt, DtType a_dt_type) {
 
     // Evolve H field in regular cells
     if (patch_type == PatchType::fine) {
@@ -1179,7 +1244,17 @@ WarpX::MacroscopicEvolveHM (int lev, PatchType patch_type, amrex::Real a_dt) {
     }
 
     // Evolve H field in PML cells
-    if (do_pml && pml[lev]->ok()) {
+    if (do_pml && pml[lev]->ok() && pml[lev]->isConvolutional()) {
+        if (patch_type == PatchType::fine) {
+            m_fdtd_solver_fp[lev]->EvolveHCPML(
+                pml[lev]->GetH_fp(), pml[lev]->GetE_fp(), pml[lev]->GetPsiB_fp(),
+                pml[lev]->GetMultiSigmaBox_fp(), a_dt, a_dt_type);
+        } else {
+            m_fdtd_solver_cp[lev]->EvolveHCPML(
+                pml[lev]->GetH_cp(), pml[lev]->GetE_cp(), pml[lev]->GetPsiB_cp(),
+                pml[lev]->GetMultiSigmaBox_cp(), a_dt, a_dt_type);
+        }
+    } else if (do_pml && pml[lev]->ok()) {
         if (patch_type == PatchType::fine) {
             m_fdtd_solver_fp[lev]->EvolveHPML(
                 pml[lev]->GetH_fp(), pml[lev]->GetE_fp(), a_dt, WarpX::do_dive_cleaning);
@@ -1192,29 +1267,64 @@ WarpX::MacroscopicEvolveHM (int lev, PatchType patch_type, amrex::Real a_dt) {
 
 // define WarpX::MacroscopicEvolveHM_2nd
 void
-WarpX::MacroscopicEvolveHM_2nd (amrex::Real a_dt)
+WarpX::MacroscopicEvolveHM_2nd (amrex::Real a_dt, DtType a_dt_type)
 {
     for (int lev = 0; lev <= finest_level; ++lev ) {
-        MacroscopicEvolveHM_2nd(lev, a_dt);
+        MacroscopicEvolveHM_2nd(lev, a_dt, a_dt_type);
     }
 }
 
 void
-WarpX::MacroscopicEvolveHM_2nd (int lev, amrex::Real a_dt) {
+WarpX::MacroscopicEvolveHM_2nd (int lev, amrex::Real a_dt, DtType a_dt_type) {
 
     WARPX_PROFILE("WarpX::MacroscopicEvolveHM_2nd()");
-    MacroscopicEvolveHM_2nd(lev, PatchType::fine, a_dt);
+    MacroscopicEvolveHM_2nd(lev, PatchType::fine, a_dt, a_dt_type);
     if (lev > 0) {
         amrex::Abort("Macroscopic EvolveHM_2nd is not implemented for lev>0, yet.");
     }
 }
 
 void
-WarpX::MacroscopicEvolveHM_2nd (int lev, PatchType patch_type, amrex::Real a_dt) {
+WarpX::MacroscopicEvolveHM_2nd (int lev, PatchType patch_type, amrex::Real a_dt, DtType a_dt_type) {
 
     // Evolve H field in regular cells
     if (patch_type == PatchType::fine) {
-        m_fdtd_solver_fp[lev]->MacroscopicEvolveHM_2nd(lev, Mfield_fp[lev], Hfield_fp[lev], Bfield_fp[lev], H_biasfield_fp[lev],  Efield_fp[lev],
+
+        // The 2nd-order scheme evaluates H_bias at the old time in the "static" part of the
+        // update and at the new time in the iterative part. If H_bias has a (possibly time-varying)
+        // excitation, save H_bias at the start of this half step, then advance it to the end of
+        // this half step (t^{n+1/2} for FirstHalf, t^{n+1} for SecondHalf; t_new = t^n here).
+        // This replaces the HbiasfieldExternal excitation that the 1st-order scheme applies after
+        // MacroscopicEvolveHM, so the number of (soft source) applications per step is unchanged.
+        const bool Hbias_excitation = (H_bias_excitation_grid_s == "parse_h_bias_excitation_grid_function");
+
+        std::array<std::unique_ptr<amrex::MultiFab>, 3> H_biasfield_old_tmp;
+        if (Hbias_excitation) {
+            for (int i = 0; i < 3; ++i) {
+                amrex::MultiFab const& Hb = *H_biasfield_fp[lev][i];
+                H_biasfield_old_tmp[i] = std::make_unique<amrex::MultiFab>(Hb.boxArray(), Hb.DistributionMap(),
+                                                                          Hb.nComp(), Hb.nGrowVect());
+                amrex::MultiFab::Copy(*H_biasfield_old_tmp[i], Hb, 0, 0, Hb.nComp(), Hb.nGrowVect());
+            }
+
+            amrex::Real const time_offset = (a_dt_type == DtType::SecondHalf) ? dt[lev] : a_dt;
+            ApplyExternalFieldExcitationOnGrid(H_biasfield_fp[lev][0].get(),
+                                               H_biasfield_fp[lev][1].get(),
+                                               H_biasfield_fp[lev][2].get(),
+                                               Hx_biasfield_xt_grid_parser->compile<4>(),
+                                               Hy_biasfield_xt_grid_parser->compile<4>(),
+                                               Hz_biasfield_xt_grid_parser->compile<4>(),
+                                               Hx_biasfield_flag_parser->compile<3>(),
+                                               Hy_biasfield_flag_parser->compile<3>(),
+                                               Hz_biasfield_flag_parser->compile<3>(),
+                                               lev, a_dt_type, time_offset);
+        }
+
+        // without an H_bias excitation, H_bias is constant in time and old == new
+        auto const& H_biasfield_old = Hbias_excitation ? H_biasfield_old_tmp : H_biasfield_fp[lev];
+
+        m_fdtd_solver_fp[lev]->MacroscopicEvolveHM_2nd(lev, Mfield_fp[lev], Hfield_fp[lev], Bfield_fp[lev],
+                                                       H_biasfield_old, H_biasfield_fp[lev], Efield_fp[lev],
                                                        a_dt, m_macroscopic_properties);
     }
     else {
@@ -1222,7 +1332,17 @@ WarpX::MacroscopicEvolveHM_2nd (int lev, PatchType patch_type, amrex::Real a_dt)
     }
 
     // Evolve H field in PML cells
-    if (do_pml && pml[lev]->ok()) {
+    if (do_pml && pml[lev]->ok() && pml[lev]->isConvolutional()) {
+        if (patch_type == PatchType::fine) {
+            m_fdtd_solver_fp[lev]->EvolveHCPML(
+                pml[lev]->GetH_fp(), pml[lev]->GetE_fp(), pml[lev]->GetPsiB_fp(),
+                pml[lev]->GetMultiSigmaBox_fp(), a_dt, a_dt_type);
+        } else {
+            m_fdtd_solver_cp[lev]->EvolveHCPML(
+                pml[lev]->GetH_cp(), pml[lev]->GetE_cp(), pml[lev]->GetPsiB_cp(),
+                pml[lev]->GetMultiSigmaBox_cp(), a_dt, a_dt_type);
+        }
+    } else if (do_pml && pml[lev]->ok()) {
         if (patch_type == PatchType::fine) {
             m_fdtd_solver_fp[lev]->EvolveHPML(
                 pml[lev]->GetH_fp(), pml[lev]->GetE_fp(), a_dt, WarpX::do_dive_cleaning );
